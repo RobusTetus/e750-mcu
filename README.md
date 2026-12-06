@@ -4,6 +4,9 @@ OpenWrt package feed with `e750-mcu`, a daemon for the OLED/battery MCU of the
 GL.iNet GL-E750 (Mudi V1/V2). Tested on Mudi V2 (MCU firmware 2.0.8) with
 OpenWrt 25.12.6.
 
+> [!NOTE]
+> This package was created with Claude Opus 5.5 model. It was tested on my real hardware (GL-E750 V2 with EM060K) and works as expected. I would highly appreciate if you could test it on your hardware and report any issues or suggestions for improvement. Thank you!
+
 ## Install on the router
 
 ```sh
@@ -15,7 +18,7 @@ reboot   # disables the login console on ttyS0, which the MCU shares
 ```
 
 The repository list can also be edited in LuCI under
-System → Software → Configure apk.
+**System → Software → Configure apk.**
 
 ## Notes
 
