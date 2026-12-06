@@ -4,7 +4,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=e750-mcu
 PKG_VERSION:=0.1
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 
 PKG_MAINTAINER:=Robin Tetour <git@robtet.dev>
 PKG_LICENSE:=GPL-2.0-only
@@ -15,7 +15,7 @@ define Package/e750-mcu
   SECTION:=utils
   CATEGORY:=Utilities
   TITLE:=OLED/battery MCU daemon for GL.iNet GL-E750 (Mudi)
-  DEPENDS:=@TARGET_ath79_nand +ucode +ucode-mod-fs +ucode-mod-ubus +ucode-mod-uci
+  DEPENDS:=@TARGET_ath79_nand +ucode +ucode-mod-fs +ucode-mod-ubus +ucode-mod-uci +coreutils-stty
   PKGARCH:=all
 endef
 
