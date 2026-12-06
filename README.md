@@ -7,8 +7,8 @@ OpenWrt 25.12.6.
 ## Install on the router
 
 ```sh
-wget -O /etc/apk/keys/e750-feed.pem https://USER.github.io/REPO/e750-feed.pem
-echo 'https://USER.github.io/REPO/packages.adb' >> /etc/apk/repositories.d/customfeeds.list
+wget -O /etc/apk/keys/e750-feed.pem https://RobusTetus.github.io/e750-mcu/e750-feed.pem
+echo 'https://RobusTetus.github.io/e750-mcu/packages.adb' >> /etc/apk/repositories.d/customfeeds.list
 apk update
 apk add e750-mcu
 reboot   # disables the login console on ttyS0, which the MCU shares

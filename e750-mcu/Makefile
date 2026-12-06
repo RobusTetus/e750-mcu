@@ -6,7 +6,7 @@ PKG_NAME:=e750-mcu
 PKG_VERSION:=0.1
 PKG_RELEASE:=1
 
-PKG_MAINTAINER:=Robin Tetour <FIXME@example.com>
+PKG_MAINTAINER:=Robin Tetour <git@robtet.dev>
 PKG_LICENSE:=GPL-2.0-only
 
 include $(INCLUDE_DIR)/package.mk
