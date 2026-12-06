@@ -1,0 +1,10 @@
+#!/bin/sh
+# The OLED/battery MCU listens on ttyS0, which is also the serial console.
+# A login shell on it would consume the MCU's replies, so disable it.
+# Takes effect after the next reboot.
+
+[ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = "glinet,gl-e750" ] || exit 0
+
+sed -i 's|^::askconsole:|#::askconsole:|' /etc/inittab
+
+exit 0

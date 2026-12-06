@@ -1,0 +1,27 @@
+# e750-mcu feed
+
+OpenWrt package feed with `e750-mcu`, a daemon for the OLED/battery MCU of the
+GL.iNet GL-E750 (Mudi V1/V2). Tested on Mudi V2 (MCU firmware 2.0.8) with
+OpenWrt 25.12.6.
+
+## Install on the router
+
+```sh
+wget -O /etc/apk/keys/e750-feed.pem https://USER.github.io/REPO/e750-feed.pem
+echo 'https://USER.github.io/REPO/packages.adb' >> /etc/apk/repositories.d/customfeeds.list
+apk update
+apk add e750-mcu
+reboot   # disables the login console on ttyS0, which the MCU shares
+```
+
+The repository list can also be edited in LuCI under
+System → Software → Configure apk.
+
+## Notes
+
+- The MCU shares `/dev/ttyS0` with the serial console. The package comments
+  out `::askconsole:` in `/etc/inittab`; uncomment it to get a login shell on
+  the UART back (the display will then stop updating).
+- Settings: `/etc/config/e750-mcu`. Battery status: `e750-mcu status`.
+- Protocol: https://github.com/gl-inet/GL-E750-MCU-instruction (the MCU drops
+  messages that are too long, and newer MCU firmware does not use `mcc`/`mnc`).

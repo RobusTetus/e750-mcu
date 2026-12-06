@@ -1,0 +1,555 @@
+#!/usr/bin/ucode -S
+// SPDX-License-Identifier: GPL-2.0-only
+//
+// e750-mcu - feed the GL.iNet GL-E750 (Mudi) OLED/battery MCU from OpenWrt
+//
+// The MCU sits on /dev/ttyS0 (shared with the serial console) at 115200 baud
+// and accepts flat JSON objects whose values are all strings. When the
+// message contains "mcu_status": "1" it answers "{OK},<pct>,<temp>,<chg>,<cycles>".
+// It also sends unsolicited events: {"shut_down": "1"} (long press of the
+// power button), Power_Saving_on / Power_Saving_off (standby toggle).
+//
+// Protocol reference: https://github.com/gl-inet/GL-E750-MCU-instruction
+
+'use strict';
+
+import * as fs from 'fs';
+
+const TTY = '/dev/ttyS0';
+const STATUS_FILE = '/var/run/e750-mcu.json';
+const FORCE_RESEND = 30;	// seconds; also refreshes battery status
+const MODEM_REFRESH = 30;	// seconds between uqmi queries
+const MODEM_PROTOS = [ 'qmi', 'mbim', 'modemmanager', '3g', 'ncm', 'wwan' ];
+const MODEM_MODES = { gsm: '2G', umts: '3G', wcdma: '3G', hspa: '3G', tdscdma: '3G', cdma: '3G', lte: '4G', nr5g: '4G+' };
+
+let ubus = null;
+let cfg = {};
+let debug = false;
+let standby = false;
+let modem_cache = null;
+let modem_ts = 0;
+
+function log(msg) {
+	system([ 'logger', '-t', 'e750-mcu', msg ]);
+}
+
+function dbg(msg) {
+	if (debug)
+		log(msg);
+}
+
+function load_config() {
+	let s = {};
+
+	try {
+		let uci = require('uci');
+		s = uci.cursor().get_all('e750-mcu', 'global') ?? {};
+	}
+	catch (e) {
+		s = {};
+	}
+
+	cfg = {
+		interval: int(s.interval ?? 5) || 5,
+		hide_psk: s.hide_psk ?? '0',
+		display_mask: s.display_mask ?? '1f',
+		custom_en: s.custom_en ?? '0',
+		content: s.content ?? '',
+		modem_device: s.modem_device ?? '/dev/cdc-wdm0',
+		modem_iface: s.modem_iface ?? 'wan'
+	};
+
+	debug = (s.debug == '1');
+}
+
+function ubus_call(obj, method, args) {
+	if (!ubus)
+		return null;
+
+	return ubus.call(obj, method, args ?? {});
+}
+
+// The MCU firmware parses JSON naively: no escapes, no nested braces.
+function clean(v, maxlen) {
+	v = (v == null) ? '' : ('' + v);
+	// only printable ASCII: the OLED font has nothing else
+	v = replace(v, /[^ -~]/g, '');
+	v = replace(v, /[{}"\\]/g, '');
+
+	if (maxlen && length(v) > maxlen)
+		v = substr(v, 0, maxlen);
+
+	return length(v) ? v : ' ';
+}
+
+const LIMITS = { ssid: 32, ssid_5g: 32, key: 64, key_5g: 64, carrier: 16, content: 64, msg: 64, vpn_server: 128 };
+
+function encode(obj) {
+	let parts = [];
+
+	for (let k, v in obj)
+		push(parts, sprintf('"%s": "%s"', k, clean(v, LIMITS[k])));
+
+	return '{ ' + join(', ', parts) + ' }';
+}
+
+function wifi_info(msg) {
+	let st = ubus_call('network.wireless', 'status') ?? {};
+
+	msg.ssid = ''; msg.up = '0'; msg.key = '';
+	msg.ssid_5g = ''; msg.up_5g = '0'; msg.key_5g = '';
+
+	for (let name, radio in st) {
+		let rc = radio.config ?? {};
+		let band = rc.band ?? ((rc.hwmode == '11a') ? '5g' : '2g');
+		let sfx = (band == '2g') ? '' : '_5g';
+
+		for (let iface in (radio.interfaces ?? [])) {
+			let c = iface.config ?? {};
+
+			if (c.mode != 'ap' || ('guest' in (c.network ?? [])))
+				continue;
+
+			msg['ssid' + sfx] = c.ssid;
+			msg['key' + sfx] = (c.encryption && c.encryption != 'none') ? (c.key ?? '') : '';
+			msg['up' + sfx] = (radio.up && !radio.disabled && !c.disabled) ? '1' : '0';
+			break;
+		}
+	}
+}
+
+function has_default_route(i) {
+	for (let r in (i.route ?? []))
+		if (r.mask == 0 && (r.target == '0.0.0.0' || r.target == '::'))
+			return true;
+
+	return false;
+}
+
+function find_iface(ifaces, name) {
+	for (let i in ifaces)
+		if (i.interface == name)
+			return i;
+
+	return null;
+}
+
+function net_info(msg, ifaces) {
+	let lan = find_iface(ifaces, 'lan');
+
+	msg.work_mode = 'Router';
+	msg.lan_ip = lan?.['ipv4-address']?.[0]?.address ?? '';
+	msg.method_nw = '';
+
+	for (let i in ifaces) {
+		if (!i.up || i.proto == 'wireguard' || !has_default_route(i))
+			continue;
+
+		let dev = i.l3_device ?? i.device ?? '';
+
+		if (i.proto in MODEM_PROTOS || match(dev, /^wwan/))
+			msg.method_nw = 'modem';
+		else if (match(dev, /-sta[0-9]*$/) || match(dev, /^wlan/))
+			msg.method_nw = 'repeater';
+		else if (match(dev, /^usb/))
+			msg.method_nw = 'tethering';
+		else
+			msg.method_nw = 'cable';
+
+		break;
+	}
+
+	msg.vpn_status = 'off';
+
+	for (let i in ifaces) {
+		if (i.proto != 'wireguard')
+			continue;
+
+		msg.vpn_type = 'wireguard';
+		msg.vpn_server = i.interface;
+		msg.vpn_status = i.up ? 'connected' : 'off';
+		break;
+	}
+
+	return lan?.l3_device ?? 'br-lan';
+}
+
+function count_clients(landev) {
+	let f = fs.open('/proc/net/arp', 'r');
+	let n = 0, line;
+
+	if (!f)
+		return 0;
+
+	f.read('line');	// header
+
+	while ((line = f.read('line'))) {
+		let p = split(trim(line), /[ \t]+/);
+
+		// flags 0x2 = complete entry
+		if (p[2] == '0x2' && p[5] == landev)
+			n++;
+	}
+
+	f.close();
+
+	return n;
+}
+
+function uqmi(arg) {
+	let p = fs.popen(sprintf("uqmi -s -d '%s' %s 2>/dev/null", cfg.modem_device, arg), 'r');
+
+	if (!p)
+		return null;
+
+	let out = p.read('all');
+	p.close();
+
+	try {
+		return json(out);
+	}
+	catch (e) {
+		return null;
+	}
+}
+
+function signal_bars(sig) {
+	let v = sig?.rsrp, th = [ -115, -105, -95, -85 ];
+
+	if (v == null) {
+		v = sig?.rssi;
+		th = [ -105, -95, -85, -75 ];
+	}
+
+	if (v == null)
+		return '0';
+
+	let b = 0;
+
+	for (let t in th)
+		if (v >= t)
+			b++;
+
+	return '' + b;
+}
+
+// GSM 03.38 default alphabet, only the ASCII-compatible part is kept
+function gsm7_char(v) {
+	switch (v) {
+	case 0x00: return '@';
+	case 0x02: return '$';
+	case 0x11: return '_';
+	case 0x0d: return '\r';
+	}
+
+	if ((v >= 0x20 && v <= 0x5a && v != 0x24 && v != 0x40) || (v >= 0x61 && v <= 0x7a))
+		return chr(v);
+
+	return '?';
+}
+
+// uqmi passes the network name through undecoded; operators often send
+// it as packed 7-bit GSM (e.g. T-Mobile CZ).
+function gsm7_unpack(s) {
+	let out = '', carry = 0, bits = 0;
+
+	for (let i = 0; i < length(s); i++) {
+		let b = ord(s, i);
+
+		out += gsm7_char(((b << bits) | carry) & 0x7f);
+		carry = b >> (7 - bits);
+
+		if (++bits == 7) {
+			out += gsm7_char(carry & 0x7f);
+			carry = 0;
+			bits = 0;
+		}
+	}
+
+	return replace(out, /[\r@]+$/, '');
+}
+
+function carrier_name(srv) {
+	let name = srv?.plmn_description ?? '';
+
+	if (match(name, /[^ -~]/)) {
+		let dec = gsm7_unpack(name);
+		name = (length(dec) && index(dec, '?') < 0) ? dec : '';
+	}
+
+	if (!length(trim(name)) && srv?.plmn_mcc != null)
+		name = sprintf('%d %02d', srv.plmn_mcc, srv.plmn_mnc);
+
+	return name;
+}
+
+function modem_info(msg, ifaces) {
+	if (!fs.access(cfg.modem_device))
+		return;
+
+	let now = time();
+
+	if (!modem_cache || now - modem_ts >= MODEM_REFRESH) {
+		modem_cache = {
+			sig: uqmi('--get-signal-info'),
+			srv: uqmi('--get-serving-system')
+		};
+		modem_ts = now;
+	}
+
+	let sig = modem_cache.sig, srv = modem_cache.srv;
+	let wan = find_iface(ifaces, cfg.modem_iface);
+
+	if (srv?.registration && srv.registration != 'registered')
+		msg.SIM = 'NO_REG';
+
+	msg.carrier = carrier_name(srv);
+	msg.modem_mode = MODEM_MODES[sig?.type] ?? '';
+	msg.signal = signal_bars(sig);
+	msg.modem_up = wan?.up ? '1' : '0';
+}
+
+// Key order follows GL's daemon. The MCU has a small receive buffer, so
+// only send what is needed and leave out defaults.
+const MSG_ORDER = [
+	'ssid_5g', 'up_5g', 'key_5g', 'ssid', 'up', 'key', 'hide_psk',
+	'SIM', 'carrier', 'signal', 'modem_mode', 'modem_up',
+	'work_mode', 'lan_ip', 'vpn_type', 'vpn_server', 'vpn_status',
+	'clients', 'clock', 'method_nw', 'disk', 'mcu_status'
+];
+
+function build_message() {
+	let m = {};
+	let ifaces = ubus_call('network.interface', 'dump')?.interface ?? [];
+
+	wifi_info(m);
+	modem_info(m, ifaces);
+
+	let landev = net_info(m, ifaces);
+	let t = localtime();
+
+	m.clients = '' + count_clients(landev);
+	m.clock = (t.year >= 2025) ? sprintf('%02d:%02d', t.hour, t.min) : 'unsync';
+	// the microSD slot is a USB card reader (05e3:0752): the card shows up as sdX
+	m.disk = length(filter(fs.lsdir('/sys/block') ?? [], (n) => match(n, /^(sd|mmcblk)/))) ? '1' : '0';
+	m.hide_psk = cfg.hide_psk;
+	m.mcu_status = '1';
+
+	// no SSID/password for disabled radios, as GL does
+	for (let sfx in [ '', '_5g' ]) {
+		if (m['up' + sfx] != '1') {
+			delete m['ssid' + sfx];
+			delete m['key' + sfx];
+		}
+	}
+
+	if (m.hide_psk == '0') delete m.hide_psk;
+	if (m.disk == '0') delete m.disk;
+	if (m.method_nw == '') delete m.method_nw;
+
+	let msg = {};
+
+	for (let k in MSG_ORDER)
+		if (m[k] != null)
+			msg[k] = m[k];
+
+	return msg;
+}
+
+// display settings go in a separate, short message (GL sends them the same way)
+function build_display_config() {
+	let msg = {
+		display_mask: cfg.display_mask,
+		custom_en: cfg.custom_en
+	};
+
+	if (cfg.custom_en == '1')
+		msg.content = cfg.content;
+
+	return msg;
+}
+
+function handle_rx(data) {
+	dbg('received: ' + data);
+
+	if (index(data, 'shut_down') >= 0) {
+		// The MCU cuts power by itself shortly after; GL's daemon only unmounts.
+		log('power button: shutdown requested by MCU');
+		system('sync; /etc/init.d/umount stop');
+		return;
+	}
+
+	// several events may arrive in one read: the last one wins
+	let ps_on = rindex(data, 'Power_Saving_on');
+	let ps_off = rindex(data, 'Power_Saving_off');
+
+	if (ps_on >= 0 || ps_off >= 0) {
+		let want = (ps_on > ps_off);
+
+		if (want && !standby) {
+			log('standby on: disabling Wi-Fi and ' + cfg.modem_iface);
+			system([ 'wifi', 'down' ]);
+			system([ 'ifdown', cfg.modem_iface ]);
+		}
+		else if (!want && standby) {
+			log('standby off: enabling Wi-Fi and ' + cfg.modem_iface);
+			system([ 'wifi', 'up' ]);
+			system([ 'ifup', cfg.modem_iface ]);
+		}
+
+		standby = want;
+	}
+
+	let m = match(data, /\{OK\},([0-9]+),(-?[0-9.]+),([0-9]+),([0-9]+)/);
+
+	if (m) {
+		fs.writefile(STATUS_FILE, sprintf('%J\n', {
+			battery: int(m[1]),
+			temperature: +m[2],
+			charging: (m[3] != '0'),
+			cycles: int(m[4]),
+			updated: time()
+		}));
+	}
+}
+
+function tty_setup() {
+	// raw mode; reads return after 0.3 s of silence (VMIN=0, VTIME=3)
+	return system(sprintf("stty -F '%s' 115200 raw -echo min 0 time 3", TTY)) == 0;
+}
+
+// Read what the MCU sent, waiting at most VTIME (0.3 s). A fresh stdio handle
+// is used each time: older ucode versions leave the EOF flag set after a
+// timed-out read, after which a persistent handle never returns data again.
+function tty_read() {
+	let f = fs.open(TTY, 'r');
+
+	if (!f)
+		return null;
+
+	let d = f.read(256);
+	f.close();
+
+	return d;
+}
+
+function tty_send(str) {
+	let w = fs.open(TTY, 'a');
+
+	if (!w)
+		return false;
+
+	w.write(str + '\n');
+	w.close();
+
+	return true;
+}
+
+function run_daemon() {
+	load_config();
+
+	if (!tty_setup())
+		log('warning: stty failed, MCU replies may not be read');
+
+	// kept open for the daemon's lifetime so the port (and its receive
+	// buffer) stays active between the short-lived reads in tty_read()
+	let keep_open = fs.open(TTY, 'r');
+
+	if (!keep_open) {
+		log('cannot open ' + TTY);
+		exit(1);
+	}
+
+	try {
+		ubus = require('ubus').connect();
+	}
+	catch (e) {
+		ubus = null;
+	}
+
+	if (!ubus)
+		log('warning: no ubus connection');
+
+	signal('TERM', () => exit(0));
+	signal('INT', () => exit(0));
+
+	// Drop anything the MCU sent while nobody was listening (replies and
+	// old button events), so stale events are not acted upon.
+	let stale = '', chunk;
+
+	while ((chunk = tty_read()))
+		stale += chunk;
+
+	if (length(stale))
+		dbg('discarded stale input: ' + stale);
+
+	log('started');
+
+	tty_send(encode(build_display_config()));
+	sleep(1000);
+
+	let last_msg = '', last_sent = 0, last_tick = 0;
+
+	while (true) {
+		let data = tty_read(), chunk;
+
+		if (data) {
+			while ((chunk = tty_read()))
+				data += chunk;
+
+			handle_rx(data);
+		}
+
+		let now = time();
+
+		if (now - last_tick >= cfg.interval) {
+			last_tick = now;
+
+			let msg = encode(build_message());
+
+			if (msg != last_msg || now - last_sent >= FORCE_RESEND) {
+				dbg('sending: ' + msg);
+				tty_send(msg);
+				last_msg = msg;
+				last_sent = now;
+			}
+		}
+
+		sleep(200);
+	}
+}
+
+function usage() {
+	print('Usage: e750-mcu                 run the daemon\n',
+	      '       e750-mcu msg <text>      show <text> on the display for 20 s\n',
+	      '       e750-mcu send <json>     send a raw JSON object to the MCU\n',
+	      '       e750-mcu status          print last battery status\n',
+	      '       e750-mcu dump            print the message the daemon would send\n');
+}
+
+switch (ARGV[0]) {
+case null:
+	run_daemon();
+	break;
+
+case 'msg':
+	exit(tty_send(encode({ msg: join(' ', slice(ARGV, 1)) })) ? 0 : 1);
+
+case 'send':
+	exit(tty_send(ARGV[1]) ? 0 : 1);
+
+case 'status':
+	print(fs.readfile(STATUS_FILE) ?? '{}\n');
+	break;
+
+case 'dump':
+	load_config();
+	try { ubus = require('ubus').connect(); } catch (e) { ubus = null; }
+	let s = encode(build_message());
+	print(s, '\n', 'length: ', length(s), '\n');
+	break;
+
+default:
+	usage();
+	exit(1);
+}
