@@ -26,7 +26,7 @@ jobs:
         uses: openwrt/gh-action-sdk@main
         env:
           # SDK container tag (see hub.docker.com/r/openwrt/sdk/tags)
-          ARCH: mips_24kc-25.12.6
+          ARCH: ath79-nand-25.12.6
           FEEDNAME: e750
           PACKAGES: e750-mcu
           INDEX: 1
@@ -38,6 +38,7 @@ jobs:
           mkdir -p site
           cp -r bin/packages/*/e750/. site/
           cp public-key.pem site/e750-feed.pem
+          test -f site/packages.adb || { echo "::error::packages.adb was not built"; exit 1; }
 
       - uses: actions/upload-pages-artifact@v3
         with:
