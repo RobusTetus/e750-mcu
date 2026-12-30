@@ -68,6 +68,35 @@ the upgrade. The display does not update in the meantime.
 5. After the upgrade, open **System → Software**, click **Update lists…** and
    install `e750-mcu` again. The feed and the package settings are kept.
 
+## Configuration
+
+Settings are stored in `/etc/config/e750-mcu`. Change them with `uci set`, then
+save them and restart the service:
+
+```sh
+uci set e750-mcu.global.modem_iface='wwan'
+uci set e750-mcu.global.hide_psk='1'
+uci commit e750-mcu
+/etc/init.d/e750-mcu restart
+```
+
+| Option | Default | Description |
+|---|---|---|
+| `enabled` | `1` | `0` = do not start the daemon |
+| `interval` | `5` | seconds between updates of the display |
+| `hide_psk` | `0` | `1` = do not show Wi-Fi passwords on the display |
+| `display_mask` | `1f` | bitmask of the 5 display pages (`1f` = all) |
+| `custom_en` | `0` | `1` = show the custom page with the text from `content` |
+| `content` | empty | text of the custom page (max 64 characters, ASCII only) |
+| `modem_device` | `/dev/cdc-wdm0` | QMI device of the modem |
+| `modem_iface` | `wan` | name of the LTE interface |
+| `debug` | `0` | `1` = log communication with the MCU (see `logread -e e750-mcu`); the log then contains your Wi-Fi passwords |
+
+> [!IMPORTANT]
+> Standby (power button) turns off Wi-Fi and the interface set in `modem_iface`.
+> If `wan` is your Ethernet connection, set `modem_iface` to the name of your LTE
+> interface, or to an unused name such as `wwan` if you do not use LTE.
+
 ## Notes
 
 - The MCU shares `/dev/ttyS0` with the serial console. The package comments
