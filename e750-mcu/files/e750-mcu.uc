@@ -19,6 +19,9 @@ const TTY = '/dev/ttyS0';
 const STATUS_FILE = '/var/run/e750-mcu.json';
 const FORCE_RESEND = 30;	// seconds; also refreshes battery status
 const MODEM_REFRESH = 30;	// seconds between uqmi queries
+const MODEM_SETTLE = 10;	// seconds the LTE interface must be up before uqmi is used
+const DISPLAY_RESEND = 120;	// seconds after start during which display settings are repeated
+const KEEP_ON_RESEND = 15;	// seconds; the MCU shows a "msg" for 20 s
 const MODEM_PROTOS = [ 'qmi', 'mbim', 'modemmanager', '3g', 'ncm', 'wwan' ];
 const MODEM_MODES = { gsm: '2G', umts: '3G', wcdma: '3G', hspa: '3G', tdscdma: '3G', cdma: '3G', lte: '4G', nr5g: '4G+' };
 
@@ -28,6 +31,7 @@ let debug = false;
 let standby = false;
 let modem_cache = null;
 let modem_ts = 0;
+let battery = null;
 
 function log(msg) {
 	system([ 'logger', '-t', 'e750-mcu', msg ]);
@@ -36,6 +40,11 @@ function log(msg) {
 function dbg(msg) {
 	if (debug)
 		log(msg);
+}
+
+// Seconds since boot. Unlike time() it does not jump when NTP sets the clock.
+function uptime() {
+	return clock(true)[0];
 }
 
 function load_config() {
@@ -51,7 +60,14 @@ function load_config() {
 
 	cfg = {
 		interval: int(s.interval ?? 5) || 5,
+		wifi: s,	// holds the per-AP wifi_<section> options
+		wifi_rotate: int(s.wifi_rotate ?? 10) || 10,
 		hide_psk: s.hide_psk ?? '0',
+		work_mode: s.work_mode ?? 'Router',
+		carrier_name: s.carrier_name ?? '',
+		clock_12h: s.clock_12h ?? '0',
+		keep_on: s.keep_on ?? '0',
+		keep_text: s.keep_text ?? '%time%  %battery%',
 		display_mask: s.display_mask ?? '1f',
 		custom_en: s.custom_en ?? '0',
 		content: s.content ?? '',
@@ -93,28 +109,70 @@ function encode(obj) {
 	return '{ ' + join(', ', parts) + ' }';
 }
 
+// Fill in %time%, %battery% etc. in user supplied text.
+function expand(text, m) {
+	let vars = {
+		time: m.clock,
+		battery: battery ? battery.battery + '%' : '?',
+		temp: battery ? battery.temperature + 'C' : '?',
+		clients: m.clients,
+		ip: m.lan_ip,
+		ssid: m.ssid ?? m.ssid_5g,
+		carrier: m.carrier,
+		wan: m.method_nw,
+		vpn: m.vpn_status
+	};
+
+	return replace(text, /%(time|battery|temp|clients|ip|ssid|carrier|wan|vpn)%/g,
+		(match, name) => vars[name] ?? '-');
+}
+
+// how: 'full', 'partial' (first 3 characters) or 'hidden'
+function mask_key(key, how) {
+	if (!length(key) || how == 'full')
+		return key ?? '';
+
+	return (how == 'partial') ? substr(key, 0, 3) + '*****' : '********';
+}
+
+// The MCU has one page per band. If several APs of a band are to be shown,
+// they take turns on that page.
 function wifi_info(msg) {
 	let st = ubus_call('network.wireless', 'status') ?? {};
-
-	msg.ssid = ''; msg.up = '0'; msg.key = '';
-	msg.ssid_5g = ''; msg.up_5g = '0'; msg.key_5g = '';
+	let aps = { '': [], '_5g': [] };
 
 	for (let name, radio in st) {
 		let rc = radio.config ?? {};
 		let band = rc.band ?? ((rc.hwmode == '11a') ? '5g' : '2g');
-		let sfx = (band == '2g') ? '' : '_5g';
+
+		if (!radio.up || radio.disabled)
+			continue;
 
 		for (let iface in (radio.interfaces ?? [])) {
 			let c = iface.config ?? {};
+			let how = cfg.wifi['wifi_' + iface.section] ??
+				(('guest' in (c.network ?? [])) ? 'off' : (cfg.hide_psk == '1') ? 'hidden' : 'full');
 
-			if (c.mode != 'ap' || ('guest' in (c.network ?? [])))
+			if (c.mode != 'ap' || c.disabled || how == 'off')
 				continue;
 
-			msg['ssid' + sfx] = c.ssid;
-			msg['key' + sfx] = (c.encryption && c.encryption != 'none') ? (c.key ?? '') : '';
-			msg['up' + sfx] = (radio.up && !radio.disabled && !c.disabled) ? '1' : '0';
-			break;
+			push(aps[(band == '2g') ? '' : '_5g'], {
+				ssid: c.ssid,
+				key: (c.encryption && c.encryption != 'none') ? mask_key(c.key, how) : ''
+			});
 		}
+	}
+
+	for (let sfx, list in aps) {
+		msg['up' + sfx] = length(list) ? '1' : '0';
+
+		if (!length(list))
+			continue;
+
+		let ap = list[int(time() / cfg.wifi_rotate) % length(list)];
+
+		msg['ssid' + sfx] = ap.ssid;
+		msg['key' + sfx] = ap.key;
 	}
 }
 
@@ -137,7 +195,7 @@ function find_iface(ifaces, name) {
 function net_info(msg, ifaces) {
 	let lan = find_iface(ifaces, 'lan');
 
-	msg.work_mode = 'Router';
+	msg.work_mode = cfg.work_mode;
 	msg.lan_ip = lan?.['ipv4-address']?.[0]?.address ?? '';
 	msg.method_nw = '';
 
@@ -196,8 +254,9 @@ function count_clients(landev) {
 	return n;
 }
 
+// Without -t, uqmi waits forever for a lost reply and blocks the daemon.
 function uqmi(arg) {
-	let p = fs.popen(sprintf("uqmi -s -d '%s' %s 2>/dev/null", cfg.modem_device, arg), 'r');
+	let p = fs.popen(sprintf("uqmi -s -t 2000 -d '%s' %s 2>/dev/null", cfg.modem_device, arg), 'r');
 
 	if (!p)
 		return null;
@@ -283,11 +342,33 @@ function carrier_name(srv) {
 	return name;
 }
 
+// The configured LTE interface or, if that is not a modem, the first one that is.
+function find_modem(ifaces) {
+	let i = find_iface(ifaces, cfg.modem_iface);
+
+	if (i && i.proto in MODEM_PROTOS)
+		return i;
+
+	return filter(ifaces, (i) => i.proto in MODEM_PROTOS)[0];
+}
+
 function modem_info(msg, ifaces) {
-	if (!fs.access(cfg.modem_device))
+	let wan = find_modem(ifaces);
+
+	if (!wan)
 		return;
 
-	let now = time();
+	msg.modem_up = wan.up ? '1' : '0';
+
+	// All uqmi processes share one stream of replies, so a query made while
+	// netifd is connecting can take its replies and make the connection fail
+	// for good. Leave the modem alone until the interface is up.
+	if (wan.proto != 'qmi' || !wan.up || wan.uptime < MODEM_SETTLE || !fs.access(cfg.modem_device)) {
+		modem_cache = null;
+		return;
+	}
+
+	let now = uptime();
 
 	if (!modem_cache || now - modem_ts >= MODEM_REFRESH) {
 		modem_cache = {
@@ -298,21 +379,19 @@ function modem_info(msg, ifaces) {
 	}
 
 	let sig = modem_cache.sig, srv = modem_cache.srv;
-	let wan = find_iface(ifaces, cfg.modem_iface);
 
 	if (srv?.registration && srv.registration != 'registered')
 		msg.SIM = 'NO_REG';
 
-	msg.carrier = carrier_name(srv);
+	msg.carrier = length(cfg.carrier_name) ? cfg.carrier_name : carrier_name(srv);
 	msg.modem_mode = MODEM_MODES[sig?.type] ?? '';
 	msg.signal = signal_bars(sig);
-	msg.modem_up = wan?.up ? '1' : '0';
 }
 
 // Key order follows GL's daemon. The MCU has a small receive buffer, so
 // only send what is needed and leave out defaults.
 const MSG_ORDER = [
-	'ssid_5g', 'up_5g', 'key_5g', 'ssid', 'up', 'key', 'hide_psk',
+	'ssid_5g', 'up_5g', 'key_5g', 'ssid', 'up', 'key',
 	'SIM', 'carrier', 'signal', 'modem_mode', 'modem_up',
 	'work_mode', 'lan_ip', 'vpn_type', 'vpn_server', 'vpn_status',
 	'clients', 'clock', 'method_nw', 'disk', 'mcu_status'
@@ -329,21 +408,13 @@ function build_message() {
 	let t = localtime();
 
 	m.clients = '' + count_clients(landev);
-	m.clock = (t.year >= 2025) ? sprintf('%02d:%02d', t.hour, t.min) : 'unsync';
+	m.clock = (t.year < 2025) ? 'unsync' :
+		(cfg.clock_12h == '1') ? sprintf('%d:%02d', (t.hour % 12) || 12, t.min) :
+		sprintf('%02d:%02d', t.hour, t.min);
 	// the microSD slot is a USB card reader (05e3:0752): the card shows up as sdX
 	m.disk = length(filter(fs.lsdir('/sys/block') ?? [], (n) => match(n, /^(sd|mmcblk)/))) ? '1' : '0';
-	m.hide_psk = cfg.hide_psk;
 	m.mcu_status = '1';
 
-	// no SSID/password for disabled radios, as GL does
-	for (let sfx in [ '', '_5g' ]) {
-		if (m['up' + sfx] != '1') {
-			delete m['ssid' + sfx];
-			delete m['key' + sfx];
-		}
-	}
-
-	if (m.hide_psk == '0') delete m.hide_psk;
 	if (m.disk == '0') delete m.disk;
 	if (m.method_nw == '') delete m.method_nw;
 
@@ -357,14 +428,14 @@ function build_message() {
 }
 
 // display settings go in a separate, short message (GL sends them the same way)
-function build_display_config() {
+function build_display_config(m) {
 	let msg = {
 		display_mask: cfg.display_mask,
 		custom_en: cfg.custom_en
 	};
 
 	if (cfg.custom_en == '1')
-		msg.content = cfg.content;
+		msg.content = expand(cfg.content, m);
 
 	return msg;
 }
@@ -385,16 +456,18 @@ function handle_rx(data) {
 
 	if (ps_on >= 0 || ps_off >= 0) {
 		let want = (ps_on > ps_off);
+		let ifaces = ubus_call('network.interface', 'dump')?.interface ?? [];
+		let iface = find_modem(ifaces)?.interface ?? cfg.modem_iface;
 
 		if (want && !standby) {
-			log('standby on: disabling Wi-Fi and ' + cfg.modem_iface);
+			log('standby on: disabling Wi-Fi and ' + iface);
 			system([ 'wifi', 'down' ]);
-			system([ 'ifdown', cfg.modem_iface ]);
+			system([ 'ifdown', iface ]);
 		}
 		else if (!want && standby) {
-			log('standby off: enabling Wi-Fi and ' + cfg.modem_iface);
+			log('standby off: enabling Wi-Fi and ' + iface);
 			system([ 'wifi', 'up' ]);
-			system([ 'ifup', cfg.modem_iface ]);
+			system([ 'ifup', iface ]);
 		}
 
 		standby = want;
@@ -403,13 +476,14 @@ function handle_rx(data) {
 	let m = match(data, /\{OK\},([0-9]+),(-?[0-9.]+),([0-9]+),([0-9]+)/);
 
 	if (m) {
-		fs.writefile(STATUS_FILE, sprintf('%J\n', {
+		battery = {
 			battery: int(m[1]),
 			temperature: +m[2],
 			charging: (m[3] != '0'),
 			cycles: int(m[4]),
 			updated: time()
-		}));
+		};
+		fs.writefile(STATUS_FILE, sprintf('%J\n', battery));
 	}
 }
 
@@ -443,6 +517,13 @@ function tty_send(str) {
 	w.close();
 
 	return true;
+}
+
+// The MCU handles one line at a time, so leave a gap after each.
+function tty_send_paced(str) {
+	dbg('sending: ' + str);
+	tty_send(str);
+	sleep(1000);
 }
 
 function run_daemon() {
@@ -485,10 +566,10 @@ function run_daemon() {
 
 	log('started');
 
-	tty_send(encode(build_display_config()));
-	sleep(1000);
-
+	let started = uptime();
 	let last_msg = '', last_sent = 0, last_tick = 0;
+	let last_display = '', last_keep = 0;
+	let m = {};
 
 	while (true) {
 		let data = tty_read(), chunk;
@@ -500,19 +581,35 @@ function run_daemon() {
 			handle_rx(data);
 		}
 
-		let now = time();
+		let now = uptime();
 
 		if (now - last_tick >= cfg.interval) {
 			last_tick = now;
 
-			let msg = encode(build_message());
+			m = build_message();
 
-			if (msg != last_msg || now - last_sent >= FORCE_RESEND) {
-				dbg('sending: ' + msg);
-				tty_send(msg);
+			let msg = encode(m);
+			let display = encode(build_display_config(m));
+
+			let refresh = (now - last_sent >= FORCE_RESEND);
+
+			// repeated at first, as the MCU may miss it while booting
+			if (display != last_display || (refresh && now - started < DISPLAY_RESEND)) {
+				tty_send_paced(display);
+				last_display = display;
+			}
+
+			if (msg != last_msg || refresh) {
+				tty_send_paced(msg);
 				last_msg = msg;
 				last_sent = now;
 			}
+		}
+
+		// not tied to the update interval, which may be longer than 20 s
+		if (cfg.keep_on == '1' && !standby && now - last_keep >= KEEP_ON_RESEND) {
+			tty_send_paced(encode({ msg: expand(cfg.keep_text, m) }));
+			last_keep = now;
 		}
 
 		sleep(200);
@@ -545,8 +642,9 @@ case 'status':
 case 'dump':
 	load_config();
 	try { ubus = require('ubus').connect(); } catch (e) { ubus = null; }
-	let s = encode(build_message());
-	print(s, '\n', 'length: ', length(s), '\n');
+	try { battery = json(fs.readfile(STATUS_FILE)); } catch (e) { battery = null; }
+	let m = build_message(), s = encode(m);
+	print(s, '\n', 'length: ', length(s), '\n', encode(build_display_config(m)), '\n');
 	break;
 
 default:
