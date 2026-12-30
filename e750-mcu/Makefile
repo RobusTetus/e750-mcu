@@ -3,8 +3,8 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=e750-mcu
-PKG_VERSION:=0.1
-PKG_RELEASE:=2
+PKG_VERSION:=0.2
+PKG_RELEASE:=1
 
 PKG_MAINTAINER:=Robin Tetour <git@robtet.dev>
 PKG_LICENSE:=GPL-2.0-only
@@ -22,7 +22,7 @@ endef
 define Package/e750-mcu/description
   Feeds the OLED display MCU of the GL.iNet GL-E750 (Mudi V1/V2) with
   Wi-Fi, LTE, network and client information, reads battery status
-  and handles power button and standby events.
+  and handles power button, side switch and standby events.
 endef
 
 define Package/e750-mcu/conffiles
@@ -33,11 +33,12 @@ define Build/Compile
 endef
 
 define Package/e750-mcu/install
-	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/init.d $(1)/etc/config $(1)/etc/uci-defaults
+	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/init.d $(1)/etc/config $(1)/etc/uci-defaults $(1)/etc/rc.button
 	$(INSTALL_BIN) ./files/e750-mcu.uc $(1)/usr/sbin/e750-mcu
 	$(INSTALL_BIN) ./files/e750-mcu.init $(1)/etc/init.d/e750-mcu
 	$(INSTALL_CONF) ./files/e750-mcu.config $(1)/etc/config/e750-mcu
 	$(INSTALL_BIN) ./files/e750-mcu.defaults $(1)/etc/uci-defaults/90-e750-mcu
+	$(INSTALL_BIN) ./files/e750-mcu.button $(1)/etc/rc.button/BTN_0
 endef
 
 $(eval $(call BuildPackage,e750-mcu))

@@ -1,0 +1,14 @@
+{
+	"admin/services/e750-mcu": {
+		"title": "Mudi Screen",
+		"order": 50,
+		"action": {
+			"type": "view",
+			"path": "e750-mcu"
+		},
+		"depends": {
+			"acl": [ "luci-app-e750-mcu" ],
+			"uci": { "e750-mcu": true }
+		}
+	}
+}

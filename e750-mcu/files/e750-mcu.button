@@ -1,0 +1,37 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Side switch of the GL-E750: turns the selected Wi-Fi networks or a VPN on/off.
+
+. /lib/functions.sh
+
+case "$ACTION" in
+	pressed) on=1 ;;
+	released) on=0 ;;
+	*) exit 0 ;;
+esac
+
+set_wifi() {
+	[ "$(uci -q get "wireless.$1")" = "wifi-iface" ] || return 0
+	uci set "wireless.$1.disabled=$((1 - on))"
+}
+
+config_load e750-mcu
+config_get action global switch_action none
+config_get vpn global switch_vpn
+config_get_bool invert global switch_invert 0
+
+[ "$invert" = 1 ] && on=$((1 - on))
+
+case "$action" in
+	wifi)
+		config_list_foreach global switch_wifi set_wifi
+		uci commit wireless
+		wifi reload
+		;;
+	vpn)
+		[ -n "$vpn" ] || exit 0
+		if [ "$on" = 1 ]; then ifup "$vpn"; else ifdown "$vpn"; fi
+		;;
+esac
+
+exit 0

@@ -1,0 +1,17 @@
+{
+	"luci-app-e750-mcu": {
+		"description": "Grant access to the GL-E750 screen and side switch settings",
+		"read": {
+			"file": {
+				"/var/run/e750-mcu.json": [ "read" ]
+			},
+			"uci": [ "e750-mcu", "network", "wireless" ]
+		},
+		"write": {
+			"file": {
+				"/usr/sbin/e750-mcu msg *": [ "exec" ]
+			},
+			"uci": [ "e750-mcu" ]
+		}
+	}
+}
