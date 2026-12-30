@@ -12,7 +12,14 @@ esac
 
 set_wifi() {
 	[ "$(uci -q get "wireless.$1")" = "wifi-iface" ] || return 0
+
+	# Remember the original state and the one set here, for uninstalling
+	local orig="$(uci -q get "wireless.$1.e750_switch")"
+	orig="${orig%% *}"
+	[ -n "$orig" ] || orig="$(uci -q get "wireless.$1.disabled")"
+
 	uci set "wireless.$1.disabled=$((1 - on))"
+	uci set "wireless.$1.e750_switch=${orig:-0} $((1 - on))"
 }
 
 config_load e750-mcu

@@ -3,7 +3,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-e750-mcu
-PKG_VERSION:=0.2
+PKG_VERSION:=0.3
 PKG_RELEASE:=1
 
 PKG_LICENSE:=GPL-2.0-only
@@ -33,6 +33,15 @@ define Package/luci-app-e750-mcu/postinst
 #!/bin/sh
 [ -n "$${IPKG_INSTROOT}" ] || {
 	rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache
+	/etc/init.d/rpcd reload
+}
+exit 0
+endef
+
+define Package/luci-app-e750-mcu/postrm
+#!/bin/sh
+[ -n "$${IPKG_INSTROOT}" ] || {
+	rm -f /tmp/luci-indexcache.*
 	/etc/init.d/rpcd reload
 }
 exit 0

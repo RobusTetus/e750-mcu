@@ -28,7 +28,7 @@ function readStatus() {
 
 function statusView(st) {
 	if (st.battery == null)
-		return [ E('small', {}, [ _('No answer from the screen yet') ]) ];
+		return [ E('small', {}, [ _(' ') ]) ]; //TODO add live view of screen status
 
 	return [
 		E('b', {}, [ `${st.battery}%` ]),

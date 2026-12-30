@@ -19,6 +19,8 @@ const TTY = '/dev/ttyS0';
 const STATUS_FILE = '/var/run/e750-mcu.json';
 const FORCE_RESEND = 30;	// seconds; also refreshes battery status
 const MODEM_REFRESH = 30;	// seconds between uqmi queries
+const MODEM_SETTLE = 10;	// seconds the LTE interface must be up before uqmi is used
+const DISPLAY_RESEND = 120;	// seconds after start during which display settings are repeated
 const KEEP_ON_RESEND = 15;	// seconds; the MCU shows a "msg" for 20 s
 const MODEM_PROTOS = [ 'qmi', 'mbim', 'modemmanager', '3g', 'ncm', 'wwan' ];
 const MODEM_MODES = { gsm: '2G', umts: '3G', wcdma: '3G', hspa: '3G', tdscdma: '3G', cdma: '3G', lte: '4G', nr5g: '4G+' };
@@ -38,6 +40,11 @@ function log(msg) {
 function dbg(msg) {
 	if (debug)
 		log(msg);
+}
+
+// Seconds since boot. Unlike time() it does not jump when NTP sets the clock.
+function uptime() {
+	return clock(true)[0];
 }
 
 function load_config() {
@@ -247,8 +254,9 @@ function count_clients(landev) {
 	return n;
 }
 
+// Without -t, uqmi waits forever for a lost reply and blocks the daemon.
 function uqmi(arg) {
-	let p = fs.popen(sprintf("uqmi -s -d '%s' %s 2>/dev/null", cfg.modem_device, arg), 'r');
+	let p = fs.popen(sprintf("uqmi -s -t 2000 -d '%s' %s 2>/dev/null", cfg.modem_device, arg), 'r');
 
 	if (!p)
 		return null;
@@ -334,11 +342,33 @@ function carrier_name(srv) {
 	return name;
 }
 
+// The configured LTE interface or, if that is not a modem, the first one that is.
+function find_modem(ifaces) {
+	let i = find_iface(ifaces, cfg.modem_iface);
+
+	if (i && i.proto in MODEM_PROTOS)
+		return i;
+
+	return filter(ifaces, (i) => i.proto in MODEM_PROTOS)[0];
+}
+
 function modem_info(msg, ifaces) {
-	if (!fs.access(cfg.modem_device))
+	let wan = find_modem(ifaces);
+
+	if (!wan)
 		return;
 
-	let now = time();
+	msg.modem_up = wan.up ? '1' : '0';
+
+	// All uqmi processes share one stream of replies, so a query made while
+	// netifd is connecting can take its replies and make the connection fail
+	// for good. Leave the modem alone until the interface is up.
+	if (wan.proto != 'qmi' || !wan.up || wan.uptime < MODEM_SETTLE || !fs.access(cfg.modem_device)) {
+		modem_cache = null;
+		return;
+	}
+
+	let now = uptime();
 
 	if (!modem_cache || now - modem_ts >= MODEM_REFRESH) {
 		modem_cache = {
@@ -349,7 +379,6 @@ function modem_info(msg, ifaces) {
 	}
 
 	let sig = modem_cache.sig, srv = modem_cache.srv;
-	let wan = find_iface(ifaces, cfg.modem_iface);
 
 	if (srv?.registration && srv.registration != 'registered')
 		msg.SIM = 'NO_REG';
@@ -357,7 +386,6 @@ function modem_info(msg, ifaces) {
 	msg.carrier = length(cfg.carrier_name) ? cfg.carrier_name : carrier_name(srv);
 	msg.modem_mode = MODEM_MODES[sig?.type] ?? '';
 	msg.signal = signal_bars(sig);
-	msg.modem_up = wan?.up ? '1' : '0';
 }
 
 // Key order follows GL's daemon. The MCU has a small receive buffer, so
@@ -428,16 +456,18 @@ function handle_rx(data) {
 
 	if (ps_on >= 0 || ps_off >= 0) {
 		let want = (ps_on > ps_off);
+		let ifaces = ubus_call('network.interface', 'dump')?.interface ?? [];
+		let iface = find_modem(ifaces)?.interface ?? cfg.modem_iface;
 
 		if (want && !standby) {
-			log('standby on: disabling Wi-Fi and ' + cfg.modem_iface);
+			log('standby on: disabling Wi-Fi and ' + iface);
 			system([ 'wifi', 'down' ]);
-			system([ 'ifdown', cfg.modem_iface ]);
+			system([ 'ifdown', iface ]);
 		}
 		else if (!want && standby) {
-			log('standby off: enabling Wi-Fi and ' + cfg.modem_iface);
+			log('standby off: enabling Wi-Fi and ' + iface);
 			system([ 'wifi', 'up' ]);
-			system([ 'ifup', cfg.modem_iface ]);
+			system([ 'ifup', iface ]);
 		}
 
 		standby = want;
@@ -536,6 +566,7 @@ function run_daemon() {
 
 	log('started');
 
+	let started = uptime();
 	let last_msg = '', last_sent = 0, last_tick = 0;
 	let last_display = '', last_keep = 0;
 	let m = {};
@@ -550,7 +581,7 @@ function run_daemon() {
 			handle_rx(data);
 		}
 
-		let now = time();
+		let now = uptime();
 
 		if (now - last_tick >= cfg.interval) {
 			last_tick = now;
@@ -560,12 +591,15 @@ function run_daemon() {
 			let msg = encode(m);
 			let display = encode(build_display_config(m));
 
-			if (display != last_display) {
+			let refresh = (now - last_sent >= FORCE_RESEND);
+
+			// repeated at first, as the MCU may miss it while booting
+			if (display != last_display || (refresh && now - started < DISPLAY_RESEND)) {
 				tty_send_paced(display);
 				last_display = display;
 			}
 
-			if (msg != last_msg || now - last_sent >= FORCE_RESEND) {
+			if (msg != last_msg || refresh) {
 				tty_send_paced(msg);
 				last_msg = msg;
 				last_sent = now;
